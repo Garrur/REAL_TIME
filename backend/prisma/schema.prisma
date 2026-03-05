@@ -1,0 +1,174 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+// TENANTS
+// ─────────────────────────────────────────────
+model Tenant {
+  id          String   @id @default(uuid())
+  name        String
+  plan        Plan     @default(FREE)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  apiKeys          ApiKey[]
+  events           Event[]
+  aggregatedMetrics AggregatedMetric[]
+  tenantUsage      TenantUsage[]
+
+  @@map("tenants")
+}
+
+enum Plan {
+  FREE
+  PRO
+  ENTERPRISE
+}
+
+// ─────────────────────────────────────────────
+// USERS (Admin / Dashboard viewers)
+// ─────────────────────────────────────────────
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(VIEWER)
+  tenantId     String?
+  createdAt    DateTime @default(now())
+
+  @@map("users")
+}
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  VIEWER
+}
+
+// ─────────────────────────────────────────────
+// API KEYS (per tenant)
+// ─────────────────────────────────────────────
+model ApiKey {
+  id          String   @id @default(uuid())
+  tenantId    String
+  keyHash     String   @unique
+  keyPrefix   String   // visible prefix e.g. "ak_live_xxxx"
+  label       String?
+  rateLimit   Int      @default(5000) // requests/min
+  isActive    Boolean  @default(true)
+  lastUsedAt  DateTime?
+  totalCalls  Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("api_keys")
+}
+
+// ─────────────────────────────────────────────
+// RAW EVENTS
+// Partitioning strategy: partition by timestamp range (monthly)
+// in production, use pg_partman or declarative partitioning:
+// PARTITION BY RANGE (timestamp)
+// ─────────────────────────────────────────────
+model Event {
+  id         String   @id @default(uuid())
+  tenantId   String
+  userId     String
+  eventType  String
+  metadata   Json     @default("{}")
+  timestamp  DateTime @default(now())
+  processed  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Composite index for tenant+time range queries
+  @@index([tenantId, timestamp])
+  // Index for background worker to pick unprocessed events
+  @@index([processed, createdAt])
+  // Index for event type analytics
+  @@index([tenantId, eventType])
+  @@map("events")
+}
+
+// ─────────────────────────────────────────────
+// AGGREGATED METRICS (pre-computed per window)
+// window: '1m' | '5m' | '1h' | '1d'
+// metric_type: 'event_count' | 'error_count' | 'unique_users' | 'top_events'
+// ─────────────────────────────────────────────
+model AggregatedMetric {
+  id          String   @id @default(uuid())
+  tenantId    String
+  window      String   // '1m', '5m', '1h', '1d'
+  metricType  String
+  value       Float
+  metadata    Json     @default("{}")
+  periodStart DateTime
+  periodEnd   DateTime
+  createdAt   DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Composite index: most queries filter on tenant + window + period
+  @@index([tenantId, window, periodStart])
+  @@index([tenantId, metricType, periodStart])
+  @@map("aggregated_metrics")
+}
+
+// ─────────────────────────────────────────────
+// TENANT USAGE (daily roll-up for billing)
+// ─────────────────────────────────────────────
+model TenantUsage {
+  id          String   @id @default(uuid())
+  tenantId    String
+  date        DateTime // date-only (truncated to day)
+  eventCount  Int      @default(0)
+  apiCalls    Int      @default(0)
+  errorCount  Int      @default(0)
+  activeUsers Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, date])
+  @@index([tenantId, date])
+  @@map("tenant_usage")
+}
+
+// ─────────────────────────────────────────────
+// SYSTEM LOGS & ALERTS
+// ─────────────────────────────────────────────
+model SystemLog {
+  id        String      @id @default(uuid())
+  level     LogLevel    @default(INFO)
+  source    String      // 'api' | 'worker' | 'scheduler' | 'alert'
+  message   String
+  metadata  Json        @default("{}")
+  resolved  Boolean     @default(false)
+  createdAt DateTime    @default(now())
+
+  @@index([level, createdAt])
+  @@index([createdAt])
+  @@map("system_logs")
+}
+
+enum LogLevel {
+  DEBUG
+  INFO
+  WARN
+  ERROR
+  ALERT
+}
